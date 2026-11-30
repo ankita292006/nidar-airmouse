@@ -26,3 +26,19 @@ dist-ssr
 .env
 .env.*
 !.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# ROS 2
+build/
+install/
+log/
+
+# Local environment
+*.env
