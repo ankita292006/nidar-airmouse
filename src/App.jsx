@@ -13,6 +13,10 @@ const [missionCompleted, setMissionCompleted] = useState(false);
   
 const [droneAltitude, setDroneAltitude] = useState(2.5);
 const [droneSpeed, setDroneSpeed] = useState(1.2);
+const [droneBattery, setDroneBattery] = useState(null);
+const [backendConnected, setBackendConnected] = useState(false);
+const [missionStatus, setMissionStatus] = useState("READY");
+const [survivorCount, setSurvivorCount] = useState(0);
 
 
   const [cameraActive, setCameraActive] = useState(false);
@@ -35,6 +39,66 @@ const [droneSpeed, setDroneSpeed] = useState(1.2);
 ]);
 
 const [selectedSurvivor, setSelectedSurvivor] = useState(null);
+
+  // READ TELEMETRY FROM THE FASTAPI BACKEND
+  useEffect(() => {
+    let isMounted = true;
+
+    const fetchTelemetry = async () => {
+      try {
+        const response = await fetch("http://127.0.0.1:8000/telemetry");
+
+        if (!response.ok) {
+          throw new Error("Backend telemetry request failed");
+        }
+
+        const data = await response.json();
+
+        if (isMounted) {
+          setDroneAltitude(Number(data.altitude ?? 0));
+          setDroneSpeed(Number(data.speed ?? 0));
+          setDroneBattery(data.battery ?? null);
+          setBackendConnected(true);
+        }
+      } catch (error) {
+        if (isMounted) {
+          setBackendConnected(false);
+        }
+        console.error("NIDAR backend connection error:", error);
+      }
+    };
+
+    fetchTelemetry();
+    const telemetryTimer = setInterval(fetchTelemetry, 1000);
+
+    return () => {
+      isMounted = false;
+      clearInterval(telemetryTimer);
+    };
+  }, []);
+  useEffect(() => {
+  const fetchMission = async () => {
+    try {
+      const response = await fetch("http://127.0.0.1:8000/mission");
+
+      if (!response.ok) {
+        throw new Error("Mission API request failed");
+      }
+
+      const data = await response.json();
+
+      setMissionStatus(data.status);
+      setSurvivorCount(data.survivors);
+    } catch (error) {
+      console.error("Mission API error:", error);
+    }
+  };
+
+  fetchMission();
+  const missionTimer = setInterval(fetchMission, 2000);
+
+  return () => clearInterval(missionTimer);
+}, []);
 
   // START WEBCAM
   const startCamera = async () => {
@@ -122,9 +186,6 @@ const [selectedSurvivor, setSelectedSurvivor] = useState(null);
         const nextPosition = route[index];
 
         setDronePosition(nextPosition);
-        
-setDroneAltitude(Number((1.5 + Math.random() * 2).toFixed(1)));
-setDroneSpeed(Number((0.5 + Math.random() * 1.5).toFixed(1)));
 
         setExploredAreas((areas) => [
   ...areas,
@@ -199,15 +260,15 @@ setMissionAborted(false);
         </div>
 
         <div className="system-status">
-          <span className="status-dot"></span>
-          SYSTEM READY
-        </div>
+  <span className="status-dot"></span>
+  SYSTEM {missionStatus}
+</div>
 
         
 <div className="telemetry">
   <span>📏 Altitude: {droneAltitude} m</span>
   <span>🚀 Speed: {droneSpeed} m/s</span>
-  <span>🔋 Battery: 85%</span>
+  <span>🔋 Battery: {droneBattery === null ? "--" : `${droneBattery}%`}</span>
 </div>
 
       </header>
@@ -433,13 +494,13 @@ setMissionAborted(false);
         </div>
 
         <div>
-          <span>SURVIVORS</span>
-          <strong>2 / 6</strong>
-        </div>
+  <span>SURVIVORS</span>
+  <strong>{survivorCount} / 6</strong>
+</div>
 
         <div>
           <span>CONNECTION</span>
-          <strong className="connected">CONNECTED</strong>
+          <strong className={backendConnected ? "connected" : ""}>{backendConnected ? "CONNECTED" : "DISCONNECTED"}</strong>
         </div>
       </section>
 
