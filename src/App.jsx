@@ -46,8 +46,7 @@ const [selectedSurvivor, setSelectedSurvivor] = useState(null);
 
     const fetchTelemetry = async () => {
       try {
-        const response = await fetch("http://127.0.0.1:8000/telemetry");
-
+        const response = await fetch("https://nidar-airmouse.onrender.com/telemetry");
         if (!response.ok) {
           throw new Error("Backend telemetry request failed");
         }
@@ -79,8 +78,7 @@ const [selectedSurvivor, setSelectedSurvivor] = useState(null);
   useEffect(() => {
   const fetchMission = async () => {
     try {
-      const response = await fetch("http://127.0.0.1:8000/mission");
-
+      const response = await fetch("https://nidar-airmouse.onrender.com/mission");
       if (!response.ok) {
         throw new Error("Mission API request failed");
       }
