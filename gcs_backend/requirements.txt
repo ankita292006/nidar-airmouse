@@ -1,2 +1,2 @@
 fastapi
-uvicorn[standard]git diff -- package-lock.json
+uvicorn[standard]
