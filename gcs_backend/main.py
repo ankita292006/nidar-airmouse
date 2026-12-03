@@ -1,6 +1,6 @@
-
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 app = FastAPI(
     title="NIDAR GCS Backend",
@@ -8,7 +8,6 @@ app = FastAPI(
     version="1.0"
 )
 
-# Allow the React frontend to communicate with the backend
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -22,7 +21,19 @@ app.add_middleware(
 )
 
 
-# Home API
+class Telemetry(BaseModel):
+    altitude: float
+    speed: float
+    battery: float
+
+
+latest_telemetry = {
+    "altitude": 2.5,
+    "speed": 1.2,
+    "battery": 85
+}
+
+
 @app.get("/")
 def home():
     return {
@@ -31,17 +42,23 @@ def home():
     }
 
 
-# Drone telemetry API
 @app.get("/telemetry")
-def telemetry():
+def get_telemetry():
+    return latest_telemetry
+
+
+@app.post("/telemetry")
+def receive_telemetry(data: Telemetry):
+    global latest_telemetry
+
+    latest_telemetry = data.model_dump()
+
     return {
-        "altitude": 2.5,
-        "speed": 1.2,
-        "battery": 85
+        "message": "Telemetry received successfully",
+        "telemetry": latest_telemetry
     }
 
 
-# Mission status API
 @app.get("/mission")
 def mission():
     return {
@@ -49,5 +66,3 @@ def mission():
         "progress": 0,
         "survivors": 2
     }
-
-
