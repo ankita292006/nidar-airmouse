@@ -1,0 +1,26 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>airmouse_bringup</name>
+  <version>0.0.1</version>
+  <description>NIDAR ROS 2 system bringup package</description>
+  <maintainer email="ankita292006@todo.todo">ankita292006</maintainer>
+  <license>MIT</license>
+
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+
+  <exec_depend>airmouse_px4</exec_depend>
+  <exec_depend>airmouse_gcs</exec_depend>
+  <exec_depend>airmouse_perception</exec_depend>
+  <exec_depend>airmouse_navigation</exec_depend>
+
+  <test_depend>ament_copyright</test_depend>
+  <test_depend>ament_flake8</test_depend>
+  <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-pytest</test_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
