@@ -59,10 +59,29 @@ def receive_telemetry(data: Telemetry):
     }
 
 
+class MissionStatus(BaseModel):
+    status: str
+    progress: float
+    survivors: int
+
+
+latest_mission = {
+    "status": "READY",
+    "progress": 0,
+    "survivors": 0
+}
+
+
 @app.get("/mission")
 def mission():
+    return latest_mission
+
+
+@app.post("/mission")
+def receive_mission_status(data: MissionStatus):
+    global latest_mission
+    latest_mission = data.model_dump()
     return {
-        "status": "READY",
-        "progress": 0,
-        "survivors": 2
+        "message": "Mission status received successfully",
+        "mission": latest_mission
     }
