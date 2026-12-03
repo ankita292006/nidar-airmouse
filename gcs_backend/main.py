@@ -13,7 +13,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[
         "http://localhost:5173",
-        "https://nidar-gcs-frontend.vercel.app"
+        "https://nidar-gcs-frontend.vercel.app",
+        "https://nidar-airmouse-orpin.vercel.app"
     ],
     allow_credentials=True,
     allow_methods=["*"],
@@ -48,3 +49,5 @@ def mission():
         "progress": 0,
         "survivors": 2
     }
+
+
