@@ -21,6 +21,7 @@ setup(
     entry_points={
         'console_scripts': [
             'gcs_bridge = airmouse_gcs.gcs_bridge:main',
+            'map_exporter = airmouse_gcs.map_exporter:main',
         ],
     },
 )
