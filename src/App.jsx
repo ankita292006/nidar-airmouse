@@ -39,8 +39,42 @@ const [survivorCount, setSurvivorCount] = useState(0);
 ]);
 
 const [selectedSurvivor, setSelectedSurvivor] = useState(null);
+const [slamMapAvailable, setSlamMapAvailable] = useState(false);
+const [slamMapUrl, setSlamMapUrl] = useState("");
+const [slamMapError, setSlamMapError] = useState("");
 
   // READ TELEMETRY FROM THE FASTAPI BACKEND
+// CHECK FOR LIVE SLAM MAP
+useEffect(() => {
+  const checkSlamMap = async () => {
+    try {
+      const response = await fetch(
+        "https://nidar-airmouse.onrender.com/map/metadata"
+      );
+      if (!response.ok) throw new Error("Map status unavailable");
+
+      const data = await response.json();
+
+      if (data.available) {
+        setSlamMapAvailable(true);
+        setSlamMapUrl(
+          `https://nidar-airmouse.onrender.com/map?t=${Date.now()}`
+        );
+        setSlamMapError("");
+      } else {
+        setSlamMapAvailable(false);
+        setSlamMapError("Waiting for live SLAM map...");
+      }
+    } catch (error) {
+      setSlamMapError("Unable to connect to SLAM map backend.");
+    }
+  };
+
+  checkSlamMap();
+  const interval = setInterval(checkSlamMap, 5000);
+
+  return () => clearInterval(interval);
+}, []);
   useEffect(() => {
     let isMounted = true;
 
@@ -317,99 +351,34 @@ setMissionAborted(false);
           </div>
         </section>
 
-        {/* MAP */}
-        <section className="panel map-panel">
-          <div className="panel-title">
-            <h2>2D MISSION MAP</h2>
-            <span>GRID VIEW</span>
-          </div>
-
-          <div className="map">
-            <div className="room room-a">
-              <span>ROOM A</span>
-            </div>
-
-            <div className="room room-b">
-              <span>ROOM B</span>
-            </div>
-
-            <div className="room room-c">
-              <span>ROOM C</span>
-            </div>
-
-            <div className="room room-d">
-              <span>ROOM D</span>
-            </div>
-            
-
-            {/* CORRIDORS */}
-            <div className="corridor corridor-1"></div>
-            <div className="corridor corridor-2"></div>
-            <div className="corridor corridor-3"></div>
-            {/* EXPLORED AREAS */}
-{exploredAreas.map((area, index) => (
-  <div
-    key={index}
-    className="explored-area"
-    style={{
-      top: `${area.top}%`,
-      left: `${area.left}%`
-    }}
-  />
-))}
-
-            {/* DRONE TRAIL */}
-            {droneTrail.map((point, index) => (
-              <div
-                key={index}
-                className="drone-trail"
-                style={{
-                  top: `${point.top}%`,
-                  left: `${point.left}%`
-                }}
-              />
-            ))}
-
-            {/* DRONE */}
-            <div
-              className="drone-marker"
-              style={{
-                top: `${dronePosition.top}%`,
-                left: `${dronePosition.left}%`
-              }}
-            >
-              🚁
-            </div>
-
-            {/* SURVIVORS */}
-           
-{/* SURVIVORS */}
-{survivors.map((survivor) => (
-  <div
-    key={survivor.id}
-    className={`survivor ${
-  survivor.id === "S1" ? "survivor-1" : "survivor-2"
-} status-${survivor.status.toLowerCase().replace(/\s+/g, "-")}`}
-    onClick={() => setSelectedSurvivor(survivor)}
-    title={`Click to tag ${survivor.id}`}
-    style={{ cursor: "pointer" }}
-  >
-    🔴 <span>{survivor.id}</span>
+        
+{/* LIVE SLAM MAP */}
+<section className="panel map-panel">
+  <div className="panel-title">
+    <h2>2D LIVE SLAM MAP</h2>
+    <span>{slamMapAvailable ? "LIVE MAP" : "WAITING FOR MAP"}</span>
   </div>
-))}
 
+  <div className="map slam-map-container">
+    {slamMapAvailable ? (
+      <img
+        src={slamMapUrl}
+        alt="Live SLAM occupancy grid map"
+        className="slam-map-image"
+      />
+    ) : (
+      <div className="slam-map-message">
+        <p>{slamMapError || "Waiting for live SLAM map..."}</p>
+        <p>Map will appear when ROS 2 publishes /map.</p>
+      </div>
+    )}
+  </div>
 
-            {/* ENTRY AND EXIT */}
-            <div className="entry">ENTRY</div>
-            <div className="exit">EXIT</div>
-          </div>
-          <div className="map-legend">
-  <span><i className="legend-drone"></i> Drone</span>
-  <span><i className="legend-explored"></i> Explored Area</span>
-  <span><i className="legend-survivor"></i> Survivor</span>
-  <span><i className="legend-unexplored"></i> Unexplored</span>
-</div>
-        </section>
+  <div className="map-legend">
+    <span>Live ROS 2 SLAM Occupancy Map</span>
+  </div>
+</section>            
+
       </main>
       
 {/* SURVIVOR DETAILS */}
