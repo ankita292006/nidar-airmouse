@@ -1,13 +1,27 @@
+import io
 import json
+import math
+import time
 
+import requests
 import rclpy
 from rclpy.node import Node
-import requests
-from std_msgs.msg import String
+from rclpy.qos import qos_profile_sensor_data
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Image as RosImage
+from std_msgs.msg import Float32, String
+
+try:
+    from PIL import Image as PilImage
+except ImportError:
+    PilImage = None
 
 
-# Local FastAPI backend for initial integration testing
-BACKEND_URL = 'https://nidar-airmouse.onrender.com/telemetry'
+def _derive_endpoint(url: str, suffix: str) -> str:
+    base = url.rstrip('/')
+    if base.endswith('/telemetry'):
+        base = base[:-len('/telemetry')]
+    return f'{base}{suffix}'
 
 
 class GCSBridge(Node):
@@ -15,95 +29,160 @@ class GCSBridge(Node):
     def __init__(self):
         super().__init__('gcs_bridge')
 
-        self.telemetry_publisher = self.create_publisher(
-            String,
-            '/airmouse/gcs/telemetry',
-            10
+        self.declare_parameter(
+            'backend_url',
+            'https://nidar-airmouse.onrender.com/telemetry'
+        )
+        self.declare_parameter('camera_url', '')
+        self.declare_parameter('publish_interval_sec', 1.0)
+        self.declare_parameter('camera_interval_sec', 0.5)
+        self.declare_parameter('data_timeout_sec', 3.0)
+
+        self.backend_url = str(self.get_parameter('backend_url').value)
+        cam_param = str(self.get_parameter('camera_url').value).strip()
+        self.camera_url = cam_param or _derive_endpoint(self.backend_url, '/camera')
+        self.interval = float(self.get_parameter('publish_interval_sec').value)
+        self.camera_interval = float(self.get_parameter('camera_interval_sec').value)
+        self.timeout = float(self.get_parameter('data_timeout_sec').value)
+
+        self.px4_state = None
+        self.altitude = None
+        self.speed = None
+        self.pos_x = 0.0
+        self.pos_y = 0.0
+        self.yaw = 0.0
+
+        self.px4_time = 0.0
+        self.altitude_time = 0.0
+        self.odom_time = 0.0
+        self.last_camera_upload = 0.0
+
+        self.create_subscription(String, '/airmouse/px4_state', self.px4_callback, 10)
+        self.create_subscription(Float32, '/airmouse/altitude_est', self.altitude_callback, 10)
+        self.create_subscription(Odometry, '/odom', self.odom_callback, qos_profile_sensor_data)
+        self.create_subscription(
+            RosImage, '/airmouse/camera/image', self.camera_callback, qos_profile_sensor_data
         )
 
-        self.status_publisher = self.create_publisher(
-            String,
-            '/airmouse/gcs/backend_status',
-            10
-        )
-
-        self.telemetry_subscription = self.create_subscription(
-            String,
-            '/airmouse/px4/telemetry',
-            self.send_telemetry,
-            10
-        )
-
-        self.timer = self.create_timer(2.0, self.fetch_telemetry)
-
+        self.timer = self.create_timer(self.interval, self.send_telemetry)
         self.get_logger().info(
-            'NIDAR GCS bridge started. Connecting to local FastAPI backend.'
+            f'GCS telemetry & camera bridge started -> {self.backend_url} (cam: {self.camera_url})'
         )
 
-    def publish_status(self, status):
-        msg = String()
-        msg.data = status
-        self.status_publisher.publish(msg)
-
-    def fetch_telemetry(self):
+    def px4_callback(self, msg):
         try:
-            response = requests.get(BACKEND_URL, timeout=5)
-            response.raise_for_status()
+            self.px4_state = json.loads(msg.data)
+            self.px4_time = time.monotonic()
+        except json.JSONDecodeError:
+            self.get_logger().warning('Invalid PX4 JSON received')
 
-            telemetry = response.json()
+    def altitude_callback(self, msg):
+        self.altitude = float(msg.data)
+        self.altitude_time = time.monotonic()
 
-            if not isinstance(telemetry, dict):
-                raise ValueError('Unexpected telemetry response format')
+    def odom_callback(self, msg):
+        pos = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        self.pos_x = float(pos.x)
+        self.pos_y = float(pos.y)
+        self.yaw = math.atan2(
+            2.0 * (q.w * q.z + q.x * q.y),
+            1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        )
+        if self.altitude is None:
+            self.altitude = max(0.0, float(pos.z))
+            self.altitude_time = time.monotonic()
 
-            telemetry_msg = String()
-            telemetry_msg.data = json.dumps(telemetry)
-            self.telemetry_publisher.publish(telemetry_msg)
+        velocity = msg.twist.twist.linear
+        self.speed = math.sqrt(
+            velocity.x ** 2 + velocity.y ** 2 + velocity.z ** 2
+        )
+        self.odom_time = time.monotonic()
 
-            self.publish_status('BACKEND_CONNECTED')
-
-        except (requests.RequestException, ValueError) as error:
-            self.publish_status('BACKEND_DISCONNECTED')
+    def camera_callback(self, msg: RosImage):
+        if PilImage is None:
+            return
+        now = time.monotonic()
+        if now - self.last_camera_upload < self.camera_interval:
+            return
+        if msg.width <= 0 or msg.height <= 0 or not msg.data:
+            return
+        try:
+            enc = msg.encoding.lower()
+            raw = bytes(msg.data)
+            if enc == 'rgb8':
+                img = PilImage.frombytes('RGB', (msg.width, msg.height), raw)
+            elif enc == 'bgr8':
+                img = PilImage.frombytes('RGB', (msg.width, msg.height), raw)
+                r, g, b = img.split()
+                img = PilImage.merge('RGB', (b, g, r))
+            else:
+                return
+            img = img.resize((480, 360))
+            buf = io.BytesIO()
+            img.save(buf, format='JPEG', quality=72)
+            buf.seek(0)
+            self.last_camera_upload = now
+            requests.post(
+                self.camera_url,
+                files={'file': ('frame.jpg', buf, 'image/jpeg')},
+                timeout=2.0
+            )
+        except Exception as error:
             self.get_logger().warning(
-                f'Backend request failed: {error}'
+                f'Camera frame upload failed: {error}',
+                throttle_duration_sec=10.0
             )
 
-    def send_telemetry(self, msg):
+    def send_telemetry(self):
+        now = time.monotonic()
+        if self.px4_state is None or not self.px4_state.get('connected', False):
+            return
+        if self.px4_state.get('battery_pct', -1) < 0:
+            return
+        if self.altitude is None or self.speed is None:
+            return
+        if (
+            now - self.px4_time > self.timeout
+            or now - self.altitude_time > self.timeout
+            or now - self.odom_time > self.timeout
+        ):
+            return
+
+        payload = {
+            'altitude': round(self.altitude, 2),
+            'speed': round(self.speed, 2),
+            'battery': float(self.px4_state['battery_pct']),
+            'x': round(self.pos_x, 2),
+            'y': round(self.pos_y, 2),
+            'yaw': round(self.yaw, 3)
+        }
+
         try:
-            telemetry = json.loads(msg.data)
-
-            if not isinstance(telemetry, dict):
-                raise ValueError('Telemetry must be a JSON object')
-
-            response = requests.post(
-                BACKEND_URL,
-                json=telemetry,
-                timeout=5
-            )
+            response = requests.post(self.backend_url, json=payload, timeout=2.0)
             response.raise_for_status()
-
-            self.publish_status('BACKEND_CONNECTED')
             self.get_logger().info(
-                'ROS 2 telemetry successfully sent to backend.'
+                'Real telemetry sent to GCS backend',
+                throttle_duration_sec=5.0
             )
-
-        except (requests.RequestException, ValueError) as error:
-            self.publish_status('BACKEND_DISCONNECTED')
+        except requests.RequestException as error:
             self.get_logger().warning(
-                f'Telemetry upload failed: {error}'
+                f'Backend connection failed: {error}',
+                throttle_duration_sec=5.0
             )
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = GCSBridge()
-
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
