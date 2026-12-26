@@ -33,6 +33,10 @@ class Telemetry(BaseModel):
     x: Optional[float] = None
     y: Optional[float] = None
     yaw: Optional[float] = None
+    front_obs: Optional[float] = None
+    left_obs: Optional[float] = None
+    right_obs: Optional[float] = None
+    avoidance_status: Optional[str] = None
 
 
 latest_telemetry = {
@@ -42,6 +46,10 @@ latest_telemetry = {
     "x": 0.0,
     "y": 0.0,
     "yaw": 0.0,
+    "front_obs": None,
+    "left_obs": None,
+    "right_obs": None,
+    "avoidance_status": "CLEAR",
     "updated_at": 0.0
 }
 
@@ -70,6 +78,8 @@ def receive_telemetry(data: Telemetry):
         payload["y"] = latest_telemetry.get("y", 0.0)
     if payload["yaw"] is None:
         payload["yaw"] = latest_telemetry.get("yaw", 0.0)
+    if payload["avoidance_status"] is None:
+        payload["avoidance_status"] = latest_telemetry.get("avoidance_status", "CLEAR")
     payload["updated_at"] = time.time()
     latest_telemetry = payload
 

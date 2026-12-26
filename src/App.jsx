@@ -47,6 +47,12 @@ function App() {
   const [droneSpeed, setDroneSpeed] = useState(0);
   const [droneBattery, setDroneBattery] = useState(null);
   const [dronePose, setDronePose] = useState({ x: 0, y: 0, yaw: 0 });
+  const [obstacles, setObstacles] = useState({
+    front: null,
+    left: null,
+    right: null,
+    status: "CLEAR"
+  });
   const [backendConnected, setBackendConnected] = useState(false);
 
   // Camera state: supports both live ROS 2 drone camera feed AND local laptop webcam
@@ -87,6 +93,12 @@ function App() {
             x: Number(data.x ?? 0),
             y: Number(data.y ?? 0),
             yaw: Number(data.yaw ?? 0)
+          });
+          setObstacles({
+            front: data.front_obs ?? null,
+            left: data.left_obs ?? null,
+            right: data.right_obs ?? null,
+            status: String(data.avoidance_status || "CLEAR").toUpperCase()
           });
           setBackendConnected(true);
         }
@@ -579,6 +591,15 @@ function App() {
         <div>
           <span>SURVIVORS</span>
           <strong>{survivorCount} / 6</strong>
+        </div>
+
+        <div>
+          <span>OBSTACLE ({obstacles.status})</span>
+          <strong className={`obs-status-${obstacles.status.toLowerCase()}`}>
+            F:{obstacles.front === null ? "--" : `${Number(obstacles.front).toFixed(2)}m`}{" "}
+            L:{obstacles.left === null ? "--" : `${Number(obstacles.left).toFixed(2)}m`}{" "}
+            R:{obstacles.right === null ? "--" : `${Number(obstacles.right).toFixed(2)}m`}
+          </strong>
         </div>
 
         <div>

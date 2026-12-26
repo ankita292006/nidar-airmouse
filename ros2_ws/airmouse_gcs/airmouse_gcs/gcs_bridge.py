@@ -9,7 +9,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image as RosImage
-from std_msgs.msg import Float32, String
+from std_msgs.msg import Float32, Float32MultiArray, String
 
 try:
     from PIL import Image as PilImage
@@ -51,6 +51,10 @@ class GCSBridge(Node):
         self.pos_x = 0.0
         self.pos_y = 0.0
         self.yaw = 0.0
+        self.front_obs = None
+        self.left_obs = None
+        self.right_obs = None
+        self.avoidance_status = 'CLEAR'
 
         self.px4_time = 0.0
         self.altitude_time = 0.0
@@ -60,6 +64,8 @@ class GCSBridge(Node):
         self.create_subscription(String, '/airmouse/px4_state', self.px4_callback, 10)
         self.create_subscription(Float32, '/airmouse/altitude_est', self.altitude_callback, 10)
         self.create_subscription(Odometry, '/odom', self.odom_callback, qos_profile_sensor_data)
+        self.create_subscription(Float32MultiArray, '/airmouse/obstacle_info', self.obstacle_callback, 10)
+        self.create_subscription(String, '/airmouse/avoidance_status', self.avoidance_callback, 10)
         self.create_subscription(
             RosImage, '/airmouse/camera/image', self.camera_callback, qos_profile_sensor_data
         )
@@ -79,6 +85,16 @@ class GCSBridge(Node):
     def altitude_callback(self, msg):
         self.altitude = float(msg.data)
         self.altitude_time = time.monotonic()
+
+    def obstacle_callback(self, msg):
+        if len(msg.data) >= 3:
+            f, l, r = float(msg.data[0]), float(msg.data[1]), float(msg.data[2])
+            self.front_obs = round(f, 2) if math.isfinite(f) else None
+            self.left_obs = round(l, 2) if math.isfinite(l) else None
+            self.right_obs = round(r, 2) if math.isfinite(r) else None
+
+    def avoidance_callback(self, msg):
+        self.avoidance_status = msg.data.strip().upper()
 
     def odom_callback(self, msg):
         pos = msg.pose.pose.position
@@ -155,7 +171,11 @@ class GCSBridge(Node):
             'battery': float(self.px4_state['battery_pct']),
             'x': round(self.pos_x, 2),
             'y': round(self.pos_y, 2),
-            'yaw': round(self.yaw, 3)
+            'yaw': round(self.yaw, 3),
+            'front_obs': self.front_obs,
+            'left_obs': self.left_obs,
+            'right_obs': self.right_obs,
+            'avoidance_status': self.avoidance_status
         }
 
         try:

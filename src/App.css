@@ -327,7 +327,7 @@ body {
 
 .status-bar {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   gap: 12px;
   margin-top: 18px;
 }
@@ -707,4 +707,20 @@ body {
   margin-top: 10px;
   font-size: 13px;
   color: #38bdf8;
+}
+
+.obs-status-clear {
+  color: #55e68a;
+  font-size: 13px !important;
+}
+
+.obs-status-slow {
+  color: #facc15;
+  font-size: 13px !important;
+}
+
+.obs-status-blocked,
+.obs-status-guard_repel {
+  color: #ff5555;
+  font-size: 13px !important;
 }
