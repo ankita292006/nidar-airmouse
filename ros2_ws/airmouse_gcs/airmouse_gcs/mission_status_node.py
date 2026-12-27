@@ -1,5 +1,6 @@
 import json
 import os
+import threading
 import time
 
 import requests
@@ -52,6 +53,12 @@ class MissionStatusNode(Node):
         self.last_command_id = 0
         self._cmd_initialized = False
 
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._status_event = threading.Event()
+        self._poll_event = threading.Event()
+        self._pending_status = None
+
         self.start_pub = self.create_publisher(Bool, '/airmouse/start', 10)
         self.abort_pub = self.create_publisher(Bool, '/airmouse/abort', 10)
         self.recall_pub = self.create_publisher(Bool, '/airmouse/recall', 10)
@@ -62,11 +69,16 @@ class MissionStatusNode(Node):
         self.create_subscription(Int32, '/airmouse/survivor_count', self.survivor_callback, 10)
         self.create_subscription(String, '/airmouse/survivors', self.survivor_list_callback, 10)
 
+        self._status_thread = threading.Thread(target=self._status_worker, daemon=True)
+        self._poll_thread = threading.Thread(target=self._poll_worker, daemon=True)
+        self._status_thread.start()
+        self._poll_thread.start()
+
         self.create_timer(2.0, self.send_status)
         self.create_timer(1.0, self.poll_command)
 
         self.get_logger().info(
-            f'Mission & command bridge started -> {self.backend_url} (cmd: {self.command_url})'
+            f'Mission & command bridge started (async keep-alive) -> {self.backend_url} (cmd: {self.command_url})'
         )
 
     def state_callback(self, msg):
@@ -120,54 +132,98 @@ class MissionStatusNode(Node):
             'progress': self._compute_progress(),
             'survivors': self.survivors,
             'elapsed_sec': self.last_elapsed_sec,
-            'survivor_list': self.survivor_list,
+            'survivor_list': list(self.survivor_list),
             'failsafe_status': self.failsafe_status
         }
+        with self._lock:
+            self._pending_status = payload
+        self._status_event.set()
 
-        try:
-            response = requests.post(self.backend_url, json=payload, timeout=2.0)
-            response.raise_for_status()
-            self.link_ok_pub.publish(Bool(data=True))
-            self.get_logger().info(
-                f'Mission status sent: {self.state} ({self.survivors}/6 survivors)',
-                throttle_duration_sec=5.0
-            )
-        except requests.RequestException as error:
-            self.link_ok_pub.publish(Bool(data=False))
-            self.get_logger().warning(
-                f'Mission backend connection failed: {error}',
-                throttle_duration_sec=5.0
-            )
+    def _status_worker(self):
+        session = requests.Session()
+        while not self._stop_event.is_set():
+            if not self._status_event.wait(timeout=0.5):
+                continue
+            self._status_event.clear()
+            with self._lock:
+                payload = self._pending_status
+                self._pending_status = None
+            if payload is None:
+                continue
+            try:
+                response = session.post(self.backend_url, json=payload, timeout=3.5)
+                response.raise_for_status()
+                self.link_ok_pub.publish(Bool(data=True))
+                self.get_logger().info(
+                    f"Mission status sent: {payload['status']} ({payload['survivors']}/6 survivors)",
+                    throttle_duration_sec=5.0
+                )
+            except requests.RequestException as error:
+                self.link_ok_pub.publish(Bool(data=False))
+                self.get_logger().warning(
+                    f'Mission backend connection failed: {error}',
+                    throttle_duration_sec=5.0
+                )
+        session.close()
 
     def poll_command(self):
-        try:
-            response = requests.get(self.command_url, timeout=2.0)
-            if response.status_code != 200:
-                self.link_ok_pub.publish(Bool(data=False))
-                return
-            self.link_ok_pub.publish(Bool(data=True))
-            data = response.json()
-            cmd_id = int(data.get('id', 0))
-            action = str(data.get('action', 'NONE')).strip().upper()
-            if not self._cmd_initialized:
-                self.last_command_id = cmd_id
-                self._cmd_initialized = True
-                return
-            if cmd_id <= self.last_command_id:
-                return
-            self.last_command_id = cmd_id
+        self._poll_event.set()
 
-            if action == 'START':
-                self.get_logger().info('GCS START command received -> publishing /airmouse/start')
-                self.start_pub.publish(Bool(data=True))
-            elif action == 'RECALL':
-                self.get_logger().warn('GCS RECALL command received -> publishing /airmouse/recall (RTH)')
-                self.recall_pub.publish(Bool(data=True))
-            elif action in ('ABORT', 'STOP'):
-                self.get_logger().warn(f'GCS {action} command received -> publishing /airmouse/abort')
-                self.abort_pub.publish(Bool(data=True))
-        except (requests.RequestException, ValueError, TypeError):
-            self.link_ok_pub.publish(Bool(data=False))
+    def _poll_worker(self):
+        session = requests.Session()
+        while not self._stop_event.is_set():
+            if not self._poll_event.wait(timeout=0.5):
+                continue
+            self._poll_event.clear()
+            try:
+                response = session.get(self.command_url, timeout=3.5)
+                if response.status_code != 200:
+                    self.link_ok_pub.publish(Bool(data=False))
+                    continue
+                self.link_ok_pub.publish(Bool(data=True))
+                data = response.json()
+                cmd_id = int(data.get('id', 0))
+                action = str(data.get('action', 'NONE')).strip().upper()
+                cmd_ts = float(data.get('timestamp', 0.0) or 0.0)
+
+                if not self._cmd_initialized:
+                    self._cmd_initialized = True
+                    self.last_command_id = cmd_id
+                    # Accept a brand-new START clicked within the last 10s so startup polling never swallows it
+                    if (
+                        action == 'START'
+                        and cmd_ts > 0.0
+                        and (time.time() - cmd_ts) <= 10.0
+                        and self.state in (None, 'INIT')
+                    ):
+                        self.get_logger().info(
+                            'Fresh GCS START command detected on startup -> publishing /airmouse/start'
+                        )
+                        self.start_pub.publish(Bool(data=True))
+                    continue
+
+                if cmd_id <= self.last_command_id:
+                    continue
+                self.last_command_id = cmd_id
+
+                if action == 'START':
+                    self.get_logger().info('GCS START command received -> publishing /airmouse/start')
+                    self.start_pub.publish(Bool(data=True))
+                elif action == 'RECALL':
+                    self.get_logger().warn('GCS RECALL command received -> publishing /airmouse/recall (RTH)')
+                    self.recall_pub.publish(Bool(data=True))
+                elif action in ('ABORT', 'STOP'):
+                    self.get_logger().warn(f'GCS {action} command received -> publishing /airmouse/abort')
+                    self.abort_pub.publish(Bool(data=True))
+            except (requests.RequestException, ValueError, TypeError):
+                self.link_ok_pub.publish(Bool(data=False))
+        session.close()
+
+    def destroy_node(self):
+        self._stop_event.set()
+        self._status_event.set()
+        self._poll_event.set()
+        super().destroy_node()
 
 
 def main(args=None):

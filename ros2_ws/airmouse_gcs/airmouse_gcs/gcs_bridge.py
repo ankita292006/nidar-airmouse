@@ -2,6 +2,7 @@ import io
 import json
 import math
 import os
+import threading
 import time
 
 import requests
@@ -37,7 +38,7 @@ class GCSBridge(Node):
         )
         self.declare_parameter('camera_url', '')
         self.declare_parameter('publish_interval_sec', 1.0)
-        self.declare_parameter('camera_interval_sec', 0.5)
+        self.declare_parameter('camera_interval_sec', 0.6)
         self.declare_parameter('data_timeout_sec', 3.0)
 
         self.backend_url = str(self.get_parameter('backend_url').value)
@@ -62,7 +63,21 @@ class GCSBridge(Node):
         self.px4_time = 0.0
         self.altitude_time = 0.0
         self.odom_time = 0.0
-        self.last_camera_upload = 0.0
+        self.last_camera_queue = 0.0
+
+        self._stop_event = threading.Event()
+        self._tel_lock = threading.Lock()
+        self._tel_event = threading.Event()
+        self._pending_tel = None
+
+        self._cam_lock = threading.Lock()
+        self._cam_event = threading.Event()
+        self._pending_cam = None
+
+        self._tel_thread = threading.Thread(target=self._telemetry_worker, daemon=True)
+        self._cam_thread = threading.Thread(target=self._camera_worker, daemon=True)
+        self._tel_thread.start()
+        self._cam_thread.start()
 
         self.create_subscription(String, '/airmouse/px4_state', self.px4_callback, 10)
         self.create_subscription(Float32, '/airmouse/altitude_est', self.altitude_callback, 10)
@@ -76,7 +91,7 @@ class GCSBridge(Node):
 
         self.timer = self.create_timer(self.interval, self.send_telemetry)
         self.get_logger().info(
-            f'GCS telemetry & camera bridge started -> {self.backend_url} (cam: {self.camera_url})'
+            f'GCS telemetry & camera bridge started (async keep-alive) -> {self.backend_url} (cam: {self.camera_url})'
         )
 
     def px4_callback(self, msg):
@@ -126,36 +141,51 @@ class GCSBridge(Node):
         if PilImage is None:
             return
         now = time.monotonic()
-        if now - self.last_camera_upload < self.camera_interval:
+        if now - self.last_camera_queue < self.camera_interval:
             return
         if msg.width <= 0 or msg.height <= 0 or not msg.data:
             return
-        try:
-            enc = msg.encoding.lower()
-            raw = bytes(msg.data)
-            if enc == 'rgb8':
-                img = PilImage.frombytes('RGB', (msg.width, msg.height), raw)
-            elif enc == 'bgr8':
-                img = PilImage.frombytes('RGB', (msg.width, msg.height), raw)
-                r, g, b = img.split()
-                img = PilImage.merge('RGB', (b, g, r))
-            else:
-                return
-            img = img.resize((480, 360))
-            buf = io.BytesIO()
-            img.save(buf, format='JPEG', quality=72)
-            buf.seek(0)
-            self.last_camera_upload = now
-            requests.post(
-                self.camera_url,
-                files={'file': ('frame.jpg', buf, 'image/jpeg')},
-                timeout=2.0
-            )
-        except Exception as error:
-            self.get_logger().warning(
-                f'Camera frame upload failed: {error}',
-                throttle_duration_sec=10.0
-            )
+        enc = msg.encoding.lower()
+        if enc not in ('rgb8', 'bgr8'):
+            return
+        self.last_camera_queue = now
+        with self._cam_lock:
+            self._pending_cam = (int(msg.width), int(msg.height), enc, bytes(msg.data))
+        self._cam_event.set()
+
+    def _camera_worker(self):
+        session = requests.Session()
+        while not self._stop_event.is_set():
+            if not self._cam_event.wait(timeout=0.5):
+                continue
+            self._cam_event.clear()
+            with self._cam_lock:
+                item = self._pending_cam
+                self._pending_cam = None
+            if item is None:
+                continue
+            w, h, enc, raw = item
+            try:
+                img = PilImage.frombytes('RGB', (w, h), raw)
+                if enc == 'bgr8':
+                    r, g, b = img.split()
+                    img = PilImage.merge('RGB', (b, g, r))
+                if w > 480 or h > 360:
+                    img = img.resize((480, 360))
+                buf = io.BytesIO()
+                img.save(buf, format='JPEG', quality=72)
+                buf.seek(0)
+                session.post(
+                    self.camera_url,
+                    files={'file': ('frame.jpg', buf, 'image/jpeg')},
+                    timeout=3.0
+                )
+            except Exception as error:
+                self.get_logger().warning(
+                    f'Camera frame upload failed: {error}',
+                    throttle_duration_sec=10.0
+                )
+        session.close()
 
     def send_telemetry(self):
         now = time.monotonic()
@@ -185,19 +215,40 @@ class GCSBridge(Node):
             'avoidance_status': self.avoidance_status,
             'failsafe_status': self.failsafe_status
         }
+        with self._tel_lock:
+            self._pending_tel = payload
+        self._tel_event.set()
 
-        try:
-            response = requests.post(self.backend_url, json=payload, timeout=2.0)
-            response.raise_for_status()
-            self.get_logger().info(
-                'Real telemetry sent to GCS backend',
-                throttle_duration_sec=5.0
-            )
-        except requests.RequestException as error:
-            self.get_logger().warning(
-                f'Backend connection failed: {error}',
-                throttle_duration_sec=5.0
-            )
+    def _telemetry_worker(self):
+        session = requests.Session()
+        while not self._stop_event.is_set():
+            if not self._tel_event.wait(timeout=0.5):
+                continue
+            self._tel_event.clear()
+            with self._tel_lock:
+                payload = self._pending_tel
+                self._pending_tel = None
+            if payload is None:
+                continue
+            try:
+                response = session.post(self.backend_url, json=payload, timeout=3.0)
+                response.raise_for_status()
+                self.get_logger().info(
+                    'Real telemetry sent to GCS backend',
+                    throttle_duration_sec=5.0
+                )
+            except requests.RequestException as error:
+                self.get_logger().warning(
+                    f'Backend connection failed: {error}',
+                    throttle_duration_sec=5.0
+                )
+        session.close()
+
+    def destroy_node(self):
+        self._stop_event.set()
+        self._tel_event.set()
+        self._cam_event.set()
+        super().destroy_node()
 
 
 def main(args=None):

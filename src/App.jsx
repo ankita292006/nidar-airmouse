@@ -267,7 +267,7 @@ function App() {
 
         if (data.available) {
           setDroneCamAvailable(true);
-          setDroneCamUrl(`${API_BASE}/camera?t=${Date.now()}`);
+          setDroneCamUrl(`${API_BASE}/camera?t=${data.timestamp || Date.now()}`);
         } else {
           setDroneCamAvailable(false);
         }
