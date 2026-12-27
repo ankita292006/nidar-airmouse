@@ -601,7 +601,7 @@ function App() {
                   className="slam-map-image"
                 />
 
-                {/* 1m x 1m Arena Reference Grid Overlay (15m x 15m) */}
+                {/* 1m x 1m Arena Reference Grid Overlay (15m x 15m, clipped cleanly to current SLAM viewport) */}
                 {gridOverlay && (
                   <svg
                     className="slam-grid-svg"
@@ -620,28 +620,32 @@ function App() {
                         strokeWidth="0.35"
                       />
                     ))}
-                    {gridOverlay.vLines.map((vl) => (
-                      <line
-                        key={`v-${vl.i}`}
-                        x1={vl.x}
-                        y1={gridOverlay.yMin}
-                        x2={vl.x}
-                        y2={gridOverlay.yMax}
-                        stroke="rgba(56, 189, 248, 0.35)"
-                        strokeWidth="0.18"
-                      />
-                    ))}
-                    {gridOverlay.hLines.map((hl) => (
-                      <line
-                        key={`h-${hl.i}`}
-                        x1={gridOverlay.xMin}
-                        y1={hl.y}
-                        x2={gridOverlay.xMax}
-                        y2={hl.y}
-                        stroke="rgba(56, 189, 248, 0.35)"
-                        strokeWidth="0.18"
-                      />
-                    ))}
+                    {gridOverlay.vLines
+                      .filter((vl) => vl.x >= 0 && vl.x <= 100)
+                      .map((vl) => (
+                        <line
+                          key={`v-${vl.i}`}
+                          x1={vl.x}
+                          y1={Math.max(0, gridOverlay.yMin)}
+                          x2={vl.x}
+                          y2={Math.min(100, gridOverlay.yMax)}
+                          stroke="rgba(56, 189, 248, 0.32)"
+                          strokeWidth="0.18"
+                        />
+                      ))}
+                    {gridOverlay.hLines
+                      .filter((hl) => hl.y >= 0 && hl.y <= 100)
+                      .map((hl) => (
+                        <line
+                          key={`h-${hl.i}`}
+                          x1={Math.max(0, gridOverlay.xMin)}
+                          y1={hl.y}
+                          x2={Math.min(100, gridOverlay.xMax)}
+                          y2={hl.y}
+                          stroke="rgba(56, 189, 248, 0.32)"
+                          strokeWidth="0.18"
+                        />
+                      ))}
                     <rect
                       x={gridOverlay.xMin}
                       y={gridOverlay.yMin}
@@ -655,13 +659,15 @@ function App() {
                     {gridOverlay.vLines.slice(0, gridOverlay.count).map((vl, idx) => {
                       const next = gridOverlay.vLines[idx + 1];
                       if (!next) return null;
+                      const cx = (vl.x + next.x) / 2;
+                      if (cx < 2 || cx > 98) return null;
                       return (
                         <text
                           key={`col-${idx}`}
-                          x={(vl.x + next.x) / 2}
-                          y={Math.min(99, gridOverlay.yMax - 0.6)}
+                          x={cx}
+                          y={Math.min(98.5, Math.max(4, gridOverlay.yMax - 0.8))}
                           fill="#7dd3fc"
-                          fontSize="1.9"
+                          fontSize="2.1"
                           textAnchor="middle"
                         >
                           {String.fromCharCode(65 + idx)}
@@ -671,13 +677,15 @@ function App() {
                     {gridOverlay.hLines.slice(0, gridOverlay.count).map((hl, idx) => {
                       const next = gridOverlay.hLines[idx + 1];
                       if (!next) return null;
+                      const cy = (hl.y + next.y) / 2;
+                      if (cy < 2 || cy > 98) return null;
                       return (
                         <text
                           key={`row-${idx}`}
-                          x={Math.max(1.2, gridOverlay.xMin + 1.0)}
-                          y={(hl.y + next.y) / 2 + 0.6}
+                          x={Math.max(1.5, Math.min(95, gridOverlay.xMin + 1.0))}
+                          y={cy + 0.7}
                           fill="#7dd3fc"
-                          fontSize="1.8"
+                          fontSize="2.0"
                           textAnchor="start"
                         >
                           {idx + 1}
