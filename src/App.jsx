@@ -1,18 +1,41 @@
 import { useState, useEffect, useRef } from "react";
 import "./App.css";
 
-const API_BASE =
-  import.meta.env.VITE_GCS_API_URL || "https://nidar-airmouse.onrender.com";
+function resolveApiBase() {
+  if (import.meta.env.VITE_GCS_API_URL) {
+    return import.meta.env.VITE_GCS_API_URL.replace(/\/+$/, "");
+  }
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    const isLocal =
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      /^192\.168\.\d+\.\d+$/.test(host) ||
+      /^10\.\d+\.\d+\.\d+$/.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(host);
+    if (isLocal) {
+      return `http://${host}:8000`;
+    }
+  }
+  return "https://nidar-airmouse.onrender.com";
+}
+
+const API_BASE = resolveApiBase();
+const IS_LOCAL_OFFLINE_GCS =
+  /^https?:\/\/(localhost|127\.0\.0\.1|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(
+    API_BASE
+  );
 
 const ACTIVE_STATES = new Set([
   "STARTING",
   "TAKEOFF",
   "EXPLORE",
   "RETURN_EXIT",
+  "RECALLING",
   "LAND"
 ]);
 
-function worldToMapPercent(wx, wy, meta) {
+function worldToMapPercentRaw(wx, wy, meta) {
   if (
     !meta ||
     !meta.available ||
@@ -27,10 +50,26 @@ function worldToMapPercent(wx, wy, meta) {
   const left = (px / meta.width) * 100;
   const top = (1 - pyFromBottom / meta.height) * 100;
   if (!Number.isFinite(left) || !Number.isFinite(top)) return null;
+  return { left, top };
+}
+
+function worldToMapPercent(wx, wy, meta) {
+  const raw = worldToMapPercentRaw(wx, wy, meta);
+  if (!raw) return null;
   return {
-    left: Math.max(2, Math.min(98, left)),
-    top: Math.max(2, Math.min(98, top))
+    left: Math.max(2, Math.min(98, raw.left)),
+    top: Math.max(2, Math.min(98, raw.top))
   };
+}
+
+function formatGridCell(grid, existingCell) {
+  if (existingCell) return String(existingCell);
+  if (Array.isArray(grid) && grid.length >= 2) {
+    const gx = Math.max(0, Math.min(25, Number(grid[0]) || 0));
+    const gy = Math.max(0, Number(grid[1]) || 0);
+    return `${String.fromCharCode(65 + gx)}${gy + 1}`;
+  }
+  return "--";
 }
 
 function App() {
@@ -53,6 +92,8 @@ function App() {
     right: null,
     status: "CLEAR"
   });
+  const [failsafeStatus, setFailsafeStatus] = useState("NOMINAL");
+  const [showGrid, setShowGrid] = useState(true);
   const [backendConnected, setBackendConnected] = useState(false);
 
   // Camera state: supports both live ROS 2 drone camera feed AND local laptop webcam
@@ -100,6 +141,9 @@ function App() {
             right: data.right_obs ?? null,
             status: String(data.avoidance_status || "CLEAR").toUpperCase()
           });
+          if (data.failsafe_status) {
+            setFailsafeStatus(String(data.failsafe_status).toUpperCase());
+          }
           setBackendConnected(true);
         }
       } catch (error) {
@@ -132,6 +176,9 @@ function App() {
         setMissionStatus(statusStr);
         setMissionProgress(Math.round(Number(data.progress ?? 0)));
         setSurvivorCount(Number(data.survivors ?? 0));
+        if (data.failsafe_status) {
+          setFailsafeStatus(String(data.failsafe_status).toUpperCase());
+        }
 
         if (typeof data.elapsed_sec === "number" && Number.isFinite(data.elapsed_sec)) {
           setElapsedSeconds(Math.max(0, Math.floor(data.elapsed_sec)));
@@ -142,11 +189,13 @@ function App() {
             const label = s.label || `S${s.id ?? idx + 1}`;
             const world = Array.isArray(s.world) ? s.world : [0, 0];
             const grid = Array.isArray(s.grid) ? s.grid : [0, 0];
+            const cell = formatGridCell(grid, s.cell);
             return {
               id: label,
               world: [Number(world[0] ?? 0), Number(world[1] ?? 0)],
               grid: [Number(grid[0] ?? 0), Number(grid[1] ?? 0)],
-              location: `(${Number(world[0] ?? 0).toFixed(1)}m, ${Number(world[1] ?? 0).toFixed(1)}m) | Grid [${grid[0]}, ${grid[1]}]`,
+              cell,
+              location: `Cell ${cell} [${grid[0]}, ${grid[1]}] | (${Number(world[0] ?? 0).toFixed(2)}m, ${Number(world[1] ?? 0).toFixed(2)}m)`,
               status: s.status || "Located"
             };
           });
@@ -304,10 +353,16 @@ function App() {
       if (action === "START") {
         setMissionStatus("STARTING");
         setElapsedSeconds(0);
+        setFailsafeStatus("NOMINAL");
         setCommandFeedback("START command sent to drone.");
+      } else if (action === "RECALL") {
+        setMissionStatus("RECALLING");
+        setFailsafeStatus("RECALL");
+        setCommandFeedback("EMERGENCY RECALL sent — drone returning to launch pad.");
       } else if (action === "ABORT") {
         setMissionStatus("ABORTING");
-        setCommandFeedback("EMERGENCY ABORT sent — drone landing.");
+        setFailsafeStatus("EMERGENCY_STOP");
+        setCommandFeedback("EMERGENCY STOP sent — drone landing immediately.");
       }
     } catch (error) {
       setCommandFeedback(`Command error: ${error.message}`);
@@ -318,20 +373,24 @@ function App() {
   };
 
   const handleSurvivorStatusChange = async (newStatus) => {
-    if (!selectedSurvivor) return;
+    if (!selectedSurvivor || missionActive) return;
     const id = selectedSurvivor.id;
 
-    setSurvivors((prev) =>
-      prev.map((s) => (s.id === id ? { ...s, status: newStatus } : s))
-    );
-    setSelectedSurvivor((prev) => (prev ? { ...prev, status: newStatus } : null));
-
     try {
-      await fetch(`${API_BASE}/survivors/${encodeURIComponent(id)}`, {
+      const response = await fetch(`${API_BASE}/survivors/${encodeURIComponent(id)}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: newStatus })
       });
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        setCommandFeedback(errData.detail || "Edits are locked during active flight.");
+        return;
+      }
+      setSurvivors((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, status: newStatus } : s))
+      );
+      setSelectedSurvivor((prev) => (prev ? { ...prev, status: newStatus } : null));
     } catch (error) {
       console.error("Survivor status update error:", error);
     }
@@ -345,18 +404,86 @@ function App() {
       ? `${slamMapMeta.width} / ${slamMapMeta.height}`
       : undefined;
 
+  // Build 1m x 1m arena reference grid overlay aligned to (arena_origin_x, arena_origin_y)
+  const gridOverlay = (() => {
+    if (!showGrid || !slamMapMeta || !slamMapMeta.available) return null;
+    const ox = Number(slamMapMeta.arena_origin_x ?? -0.5);
+    const oy = Number(slamMapMeta.arena_origin_y ?? 0.6);
+    const count = Math.max(1, Math.min(25, Number(slamMapMeta.arena_grid_size ?? 15)));
+    const cell = Math.max(0.25, Number(slamMapMeta.grid_cell_size ?? 1.0));
+    const bl = worldToMapPercentRaw(ox, oy, slamMapMeta);
+    const tr = worldToMapPercentRaw(ox + count * cell, oy + count * cell, slamMapMeta);
+    if (!bl || !tr) return null;
+
+    const vLines = [];
+    const hLines = [];
+    for (let i = 0; i <= count; i++) {
+      const pV = worldToMapPercentRaw(ox + i * cell, oy, slamMapMeta);
+      const pH = worldToMapPercentRaw(ox, oy + i * cell, slamMapMeta);
+      if (pV) vLines.push({ i, x: pV.left });
+      if (pH) hLines.push({ i, y: pH.top });
+    }
+
+    const survivorCells = survivors
+      .map((s) => {
+        const gx = Number(s.grid?.[0]);
+        const gy = Number(s.grid?.[1]);
+        if (!Number.isFinite(gx) || !Number.isFinite(gy)) return null;
+        const c0 = worldToMapPercentRaw(ox + gx * cell, oy + gy * cell, slamMapMeta);
+        const c1 = worldToMapPercentRaw(
+          ox + (gx + 1) * cell,
+          oy + (gy + 1) * cell,
+          slamMapMeta
+        );
+        if (!c0 || !c1) return null;
+        return {
+          id: s.id,
+          cell: s.cell,
+          x: Math.min(c0.left, c1.left),
+          y: Math.min(c0.top, c1.top),
+          w: Math.abs(c1.left - c0.left),
+          h: Math.abs(c1.top - c0.top)
+        };
+      })
+      .filter(Boolean);
+
+    return {
+      xMin: Math.min(bl.left, tr.left),
+      yMin: Math.min(bl.top, tr.top),
+      xMax: Math.max(bl.left, tr.left),
+      yMax: Math.max(bl.top, tr.top),
+      vLines,
+      hLines,
+      survivorCells,
+      count
+    };
+  })();
+
   return (
     <div className="gcs">
       {/* HEADER */}
       <header className="header">
         <div>
           <h1>NIDAR GCS</h1>
-          <p>Indoor Search &amp; Rescue Mission</p>
+          <p>
+            Indoor Search &amp; Rescue Mission{" "}
+            <span
+              className={
+                IS_LOCAL_OFFLINE_GCS ? "net-badge net-local" : "net-badge net-cloud"
+              }
+              title={`API: ${API_BASE}`}
+            >
+              {IS_LOCAL_OFFLINE_GCS ? "LOCAL OFFLINE GCS" : "CLOUD DEMO MODE"}
+            </span>
+          </p>
         </div>
 
         <div className="system-status">
           <span className="status-dot"></span>
           SYSTEM {missionStatus}
+          {failsafeStatus !== "NOMINAL" && (
+            <span className="failsafe-badge"> • FS: {failsafeStatus}</span>
+          )}
         </div>
 
         <div className="telemetry">
@@ -422,8 +549,17 @@ function App() {
 
           <div className="camera-controls">
             {!showingWebcam ? (
-              <button className="start-button" onClick={startWebcam}>
-                ▶ START WEBCAM
+              <button
+                className="start-button"
+                onClick={startWebcam}
+                disabled={missionActive}
+                title={
+                  missionActive
+                    ? "Locked during active mission — viewing drone camera only (NIDAR Rule Sec. 4)"
+                    : "Preview local webcam when idle"
+                }
+              >
+                {missionActive ? "🔒 DRONE CAM LOCKED (FLIGHT)" : "▶ START WEBCAM"}
               </button>
             ) : (
               <button className="abort-button" onClick={stopWebcam}>
@@ -433,15 +569,24 @@ function App() {
           </div>
         </section>
 
-        {/* LIVE SLAM MAP WITH SURVIVOR & DRONE OVERLAY */}
+        {/* LIVE SLAM MAP WITH 1m×1m REFERENCE GRID, SURVIVOR & DRONE OVERLAY */}
         <section className="panel map-panel">
           <div className="panel-title">
-            <h2>2D LIVE SLAM MAP</h2>
-            <span>
-              {slamMapAvailable
-                ? `LIVE MAP (${slamMapMeta?.width || 0}×${slamMapMeta?.height || 0})`
-                : "WAITING FOR MAP"}
-            </span>
+            <h2>2D LIVE SLAM MAP (1m × 1m GRID)</h2>
+            <div className="map-header-actions">
+              <button
+                type="button"
+                className={`grid-toggle-btn ${showGrid ? "active" : ""}`}
+                onClick={() => setShowGrid((v) => !v)}
+              >
+                {showGrid ? "GRID 1m: ON" : "GRID 1m: OFF"}
+              </button>
+              <span>
+                {slamMapAvailable
+                  ? `LIVE (${slamMapMeta?.width || 0}×${slamMapMeta?.height || 0})`
+                  : "WAITING FOR MAP"}
+              </span>
+            </div>
           </div>
 
           <div className="map slam-map-container">
@@ -455,6 +600,92 @@ function App() {
                   alt="Live SLAM occupancy grid map"
                   className="slam-map-image"
                 />
+
+                {/* 1m x 1m Arena Reference Grid Overlay (15m x 15m) */}
+                {gridOverlay && (
+                  <svg
+                    className="slam-grid-svg"
+                    viewBox="0 0 100 100"
+                    preserveAspectRatio="none"
+                  >
+                    {gridOverlay.survivorCells.map((sc) => (
+                      <rect
+                        key={`cell-${sc.id}`}
+                        x={sc.x}
+                        y={sc.y}
+                        width={sc.w}
+                        height={sc.h}
+                        fill="rgba(239, 68, 68, 0.25)"
+                        stroke="rgba(239, 68, 68, 0.9)"
+                        strokeWidth="0.35"
+                      />
+                    ))}
+                    {gridOverlay.vLines.map((vl) => (
+                      <line
+                        key={`v-${vl.i}`}
+                        x1={vl.x}
+                        y1={gridOverlay.yMin}
+                        x2={vl.x}
+                        y2={gridOverlay.yMax}
+                        stroke="rgba(56, 189, 248, 0.35)"
+                        strokeWidth="0.18"
+                      />
+                    ))}
+                    {gridOverlay.hLines.map((hl) => (
+                      <line
+                        key={`h-${hl.i}`}
+                        x1={gridOverlay.xMin}
+                        y1={hl.y}
+                        x2={gridOverlay.xMax}
+                        y2={hl.y}
+                        stroke="rgba(56, 189, 248, 0.35)"
+                        strokeWidth="0.18"
+                      />
+                    ))}
+                    <rect
+                      x={gridOverlay.xMin}
+                      y={gridOverlay.yMin}
+                      width={gridOverlay.xMax - gridOverlay.xMin}
+                      height={gridOverlay.yMax - gridOverlay.yMin}
+                      fill="none"
+                      stroke="#38bdf8"
+                      strokeWidth="0.4"
+                      strokeDasharray="1.2 0.8"
+                    />
+                    {gridOverlay.vLines.slice(0, gridOverlay.count).map((vl, idx) => {
+                      const next = gridOverlay.vLines[idx + 1];
+                      if (!next) return null;
+                      return (
+                        <text
+                          key={`col-${idx}`}
+                          x={(vl.x + next.x) / 2}
+                          y={Math.min(99, gridOverlay.yMax - 0.6)}
+                          fill="#7dd3fc"
+                          fontSize="1.9"
+                          textAnchor="middle"
+                        >
+                          {String.fromCharCode(65 + idx)}
+                        </text>
+                      );
+                    })}
+                    {gridOverlay.hLines.slice(0, gridOverlay.count).map((hl, idx) => {
+                      const next = gridOverlay.hLines[idx + 1];
+                      if (!next) return null;
+                      return (
+                        <text
+                          key={`row-${idx}`}
+                          x={Math.max(1.2, gridOverlay.xMin + 1.0)}
+                          y={(hl.y + next.y) / 2 + 0.6}
+                          fill="#7dd3fc"
+                          fontSize="1.8"
+                          textAnchor="start"
+                        >
+                          {idx + 1}
+                        </text>
+                      );
+                    })}
+                  </svg>
+                )}
 
                 {/* Live Drone Position Pin */}
                 {dronePin && (
@@ -518,7 +749,7 @@ function App() {
                       className="survivor-chip"
                       onClick={() => setSelectedSurvivor(s)}
                     >
-                      {s.id} ({s.world[0].toFixed(1)}, {s.world[1].toFixed(1)})
+                      {s.id} [{s.cell}] ({s.world[0].toFixed(1)}, {s.world[1].toFixed(1)})
                     </button>
                   ))
                 : "None yet"}
@@ -543,11 +774,19 @@ function App() {
             <strong>Status:</strong> {selectedSurvivor.status}
           </p>
 
-          <label htmlFor="survivor-status">Update Survivor Status</label>
+          <label htmlFor="survivor-status">
+            Update Survivor Status{" "}
+            {missionActive && (
+              <span className="lock-note">
+                (🔒 Locked during active flight — NIDAR Rule 8.28)
+              </span>
+            )}
+          </label>
 
           <select
             id="survivor-status"
             value={selectedSurvivor.status}
+            disabled={missionActive}
             onChange={(event) => handleSurvivorStatusChange(event.target.value)}
           >
             <option value="Unassessed">Unassessed</option>
@@ -636,11 +875,21 @@ function App() {
         </button>
 
         <button
+          className="recall-button"
+          onClick={() => sendCommand("RECALL")}
+          disabled={!missionActive || commandBusy}
+          title="Autonomously return to the 2ft × 2ft exit/launch pad and land"
+        >
+          ↩ EMERGENCY RECALL (RTH)
+        </button>
+
+        <button
           className="abort-button"
           onClick={() => sendCommand("ABORT")}
           disabled={commandBusy}
+          title="Immediate emergency stop & land in place"
         >
-          ⚠ EMERGENCY ABORT
+          ⚠ EMERGENCY STOP
         </button>
       </section>
 

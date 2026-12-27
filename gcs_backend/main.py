@@ -17,9 +17,12 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "http://localhost:4173",
+        "http://127.0.0.1:4173",
         "https://nidar-gcs-frontend.vercel.app",
         "https://nidar-airmouse-orpin.vercel.app"
     ],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -37,6 +40,7 @@ class Telemetry(BaseModel):
     left_obs: Optional[float] = None
     right_obs: Optional[float] = None
     avoidance_status: Optional[str] = None
+    failsafe_status: Optional[str] = None
 
 
 latest_telemetry = {
@@ -50,6 +54,7 @@ latest_telemetry = {
     "left_obs": None,
     "right_obs": None,
     "avoidance_status": "CLEAR",
+    "failsafe_status": "NOMINAL",
     "updated_at": 0.0
 }
 
@@ -80,6 +85,8 @@ def receive_telemetry(data: Telemetry):
         payload["yaw"] = latest_telemetry.get("yaw", 0.0)
     if payload["avoidance_status"] is None:
         payload["avoidance_status"] = latest_telemetry.get("avoidance_status", "CLEAR")
+    if payload["failsafe_status"] is None:
+        payload["failsafe_status"] = latest_telemetry.get("failsafe_status", "NOMINAL")
     payload["updated_at"] = time.time()
     latest_telemetry = payload
 
@@ -95,7 +102,17 @@ class MissionStatus(BaseModel):
     survivors: int
     elapsed_sec: Optional[int] = None
     survivor_list: Optional[List[dict[str, Any]]] = None
+    failsafe_status: Optional[str] = None
 
+
+ACTIVE_FLIGHT_STATES = {
+    "STARTING",
+    "TAKEOFF",
+    "EXPLORE",
+    "RETURN_EXIT",
+    "RECALLING",
+    "LAND"
+}
 
 latest_mission = {
     "status": "READY",
@@ -103,6 +120,7 @@ latest_mission = {
     "survivors": 0,
     "elapsed_sec": 0,
     "survivor_list": [],
+    "failsafe_status": "NOMINAL",
     "updated_at": 0.0
 }
 
@@ -148,8 +166,20 @@ def receive_mission_status(data: MissionStatus):
         key = sid if sid.startswith("S") else f"S{sid}"
         merged = dict(item)
         merged["label"] = key
+        if not merged.get("cell"):
+            grid = merged.get("grid")
+            if isinstance(grid, (list, tuple)) and len(grid) >= 2:
+                gx = max(0, min(25, int(grid[0])))
+                gy = max(0, int(grid[1]))
+                merged["cell"] = f"{chr(ord('A') + gx)}{gy + 1}"
         merged["status"] = survivor_triage_status.get(key, item.get("status", "Located"))
         merged_list.append(merged)
+
+    failsafe = (
+        str(data.failsafe_status).strip().upper()
+        if data.failsafe_status is not None
+        else latest_mission.get("failsafe_status", "NOMINAL")
+    )
 
     latest_mission = {
         "status": status_upper,
@@ -157,6 +187,7 @@ def receive_mission_status(data: MissionStatus):
         "survivors": int(data.survivors),
         "elapsed_sec": elapsed,
         "survivor_list": merged_list,
+        "failsafe_status": failsafe,
         "updated_at": time.time()
     }
     return {
@@ -179,6 +210,11 @@ def get_survivors():
 
 @app.patch("/survivors/{survivor_key}")
 def update_survivor_status(survivor_key: str, data: SurvivorStatusUpdate):
+    if latest_mission.get("status") in ACTIVE_FLIGHT_STATES:
+        raise HTTPException(
+            status_code=403,
+            detail="Manual survivor edits are locked during active autonomous flight (NIDAR Rule 8.28)"
+        )
     key = survivor_key if survivor_key.startswith("S") else f"S{survivor_key}"
     survivor_triage_status[key] = data.status
     for item in latest_mission.get("survivor_list", []):
@@ -208,10 +244,10 @@ def send_command(data: CommandRequest):
     global latest_command, mission_started_at
 
     action = str(data.action).strip().upper()
-    if action not in ("START", "ABORT", "STOP", "RESET"):
+    if action not in ("START", "RECALL", "ABORT", "STOP", "RESET"):
         raise HTTPException(
             status_code=400,
-            detail="Action must be START, ABORT, STOP, or RESET"
+            detail="Action must be START, RECALL, ABORT, STOP, or RESET"
         )
 
     latest_command = {
@@ -224,8 +260,13 @@ def send_command(data: CommandRequest):
         mission_started_at = time.time()
         latest_mission["status"] = "STARTING"
         latest_mission["elapsed_sec"] = 0
+        latest_mission["failsafe_status"] = "NOMINAL"
+    elif action == "RECALL":
+        latest_mission["status"] = "RECALLING"
+        latest_mission["failsafe_status"] = "RECALL"
     elif action in ("ABORT", "STOP"):
         latest_mission["status"] = "ABORTING"
+        latest_mission["failsafe_status"] = "EMERGENCY_STOP"
     elif action == "RESET":
         mission_started_at = None
         survivor_triage_status.clear()
@@ -234,6 +275,7 @@ def send_command(data: CommandRequest):
         latest_mission["survivors"] = 0
         latest_mission["elapsed_sec"] = 0
         latest_mission["survivor_list"] = []
+        latest_mission["failsafe_status"] = "NOMINAL"
 
     return {
         "message": f"Command {action} queued",
@@ -250,7 +292,11 @@ latest_map_metadata = {
     "resolution": 0.0,
     "origin_x": 0.0,
     "origin_y": 0.0,
-    "origin_yaw": 0.0
+    "origin_yaw": 0.0,
+    "arena_origin_x": -0.5,
+    "arena_origin_y": 0.6,
+    "arena_grid_size": 15,
+    "grid_cell_size": 1.0
 }
 
 
@@ -262,7 +308,11 @@ async def receive_map(
     resolution: float = Form(...),
     origin_x: float = Form(...),
     origin_y: float = Form(...),
-    origin_yaw: float = Form(...)
+    origin_yaw: float = Form(...),
+    arena_origin_x: float = Form(-0.5),
+    arena_origin_y: float = Form(0.6),
+    arena_grid_size: int = Form(15),
+    grid_cell_size: float = Form(1.0)
 ):
     global latest_map_image, latest_map_metadata
 
@@ -295,7 +345,11 @@ async def receive_map(
         "resolution": resolution,
         "origin_x": origin_x,
         "origin_y": origin_y,
-        "origin_yaw": origin_yaw
+        "origin_yaw": origin_yaw,
+        "arena_origin_x": arena_origin_x,
+        "arena_origin_y": arena_origin_y,
+        "arena_grid_size": arena_grid_size,
+        "grid_cell_size": grid_cell_size
     }
 
     return {

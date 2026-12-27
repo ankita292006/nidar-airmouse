@@ -1,5 +1,6 @@
 import io
 import math
+import os
 from pathlib import Path
 
 import requests
@@ -15,17 +16,26 @@ class MapExporter(Node):
     def __init__(self):
         super().__init__('map_exporter')
 
+        default_base = os.environ.get('NIDAR_GCS_URL', 'http://127.0.0.1:8000').rstrip('/')
         self.declare_parameter('map_topic', '/map')
         self.declare_parameter('output_dir', str(Path.home() / 'nidar_maps'))
         self.declare_parameter(
             'backend_url',
-            'https://nidar-airmouse.onrender.com/map'
+            f'{default_base}/map'
         )
         self.declare_parameter('save_interval_sec', 5.0)
+        self.declare_parameter('arena_origin_x', -0.5)
+        self.declare_parameter('arena_origin_y', 0.6)
+        self.declare_parameter('arena_grid_size', 15)
+        self.declare_parameter('grid_cell_size', 1.0)
 
         self.map_topic = self.get_parameter('map_topic').value
         self.output_dir = Path(self.get_parameter('output_dir').value).expanduser()
         self.backend_url = self.get_parameter('backend_url').value
+        self.arena_origin_x = float(self.get_parameter('arena_origin_x').value)
+        self.arena_origin_y = float(self.get_parameter('arena_origin_y').value)
+        self.arena_grid_size = int(self.get_parameter('arena_grid_size').value)
+        self.grid_cell_size = float(self.get_parameter('grid_cell_size').value)
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.latest_map = None
@@ -103,7 +113,11 @@ class MapExporter(Node):
                     'resolution': msg.info.resolution,
                     'origin_x': origin.position.x,
                     'origin_y': origin.position.y,
-                    'origin_yaw': yaw
+                    'origin_yaw': yaw,
+                    'arena_origin_x': self.arena_origin_x,
+                    'arena_origin_y': self.arena_origin_y,
+                    'arena_grid_size': self.arena_grid_size,
+                    'grid_cell_size': self.grid_cell_size
                 },
                 timeout=5.0
             )

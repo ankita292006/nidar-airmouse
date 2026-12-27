@@ -1,6 +1,7 @@
 import io
 import json
 import math
+import os
 import time
 
 import requests
@@ -29,9 +30,10 @@ class GCSBridge(Node):
     def __init__(self):
         super().__init__('gcs_bridge')
 
+        default_base = os.environ.get('NIDAR_GCS_URL', 'http://127.0.0.1:8000').rstrip('/')
         self.declare_parameter(
             'backend_url',
-            'https://nidar-airmouse.onrender.com/telemetry'
+            f'{default_base}/telemetry'
         )
         self.declare_parameter('camera_url', '')
         self.declare_parameter('publish_interval_sec', 1.0)
@@ -55,6 +57,7 @@ class GCSBridge(Node):
         self.left_obs = None
         self.right_obs = None
         self.avoidance_status = 'CLEAR'
+        self.failsafe_status = 'NOMINAL'
 
         self.px4_time = 0.0
         self.altitude_time = 0.0
@@ -66,6 +69,7 @@ class GCSBridge(Node):
         self.create_subscription(Odometry, '/odom', self.odom_callback, qos_profile_sensor_data)
         self.create_subscription(Float32MultiArray, '/airmouse/obstacle_info', self.obstacle_callback, 10)
         self.create_subscription(String, '/airmouse/avoidance_status', self.avoidance_callback, 10)
+        self.create_subscription(String, '/airmouse/failsafe_status', self.failsafe_callback, 10)
         self.create_subscription(
             RosImage, '/airmouse/camera/image', self.camera_callback, qos_profile_sensor_data
         )
@@ -95,6 +99,9 @@ class GCSBridge(Node):
 
     def avoidance_callback(self, msg):
         self.avoidance_status = msg.data.strip().upper()
+
+    def failsafe_callback(self, msg):
+        self.failsafe_status = msg.data.strip().upper()
 
     def odom_callback(self, msg):
         pos = msg.pose.pose.position
@@ -175,7 +182,8 @@ class GCSBridge(Node):
             'front_obs': self.front_obs,
             'left_obs': self.left_obs,
             'right_obs': self.right_obs,
-            'avoidance_status': self.avoidance_status
+            'avoidance_status': self.avoidance_status,
+            'failsafe_status': self.failsafe_status
         }
 
         try:
