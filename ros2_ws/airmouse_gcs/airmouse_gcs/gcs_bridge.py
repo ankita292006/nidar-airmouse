@@ -66,7 +66,7 @@ class GCSBridge(Node):
 
         self.create_subscription(String, '/airmouse/px4_state', self.px4_callback, 10)
         self.create_subscription(Float32, '/airmouse/altitude_est', self.altitude_callback, 10)
-        self.create_subscription(Odometry, '/odom', self.odom_callback, qos_profile_sensor_data)
+        self.create_subscription(Odometry, '/odom', self.odom_callback, 10)
         self.create_subscription(Float32MultiArray, '/airmouse/obstacle_info', self.obstacle_callback, 10)
         self.create_subscription(String, '/airmouse/avoidance_status', self.avoidance_callback, 10)
         self.create_subscription(String, '/airmouse/failsafe_status', self.failsafe_callback, 10)
